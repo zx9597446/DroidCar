@@ -224,8 +224,8 @@ class VideoSender(
                 stop()
                 return false
             }
-            val bitrate = encoderBitrate(width, height, targetFps)
-            log("VIDEO: starting encoder ${width}x$height@$targetFps ${bitrate / 1_000_000}Mbps (port connected)")
+            val bitrate = if (magicCarLinkCompat) MAGIC_CAR_LINK_BITRATE else encoderBitrate(width, height, targetFps)
+            log("VIDEO: starting encoder ${width}x$height@$targetFps ${"%.1f".format(bitrate / 1e6)}Mbps (port connected)")
 
             // Tried in order: [High (clarity first) + level 4.0] -> [level 4.0] -> [fully automatic].
             // Level 4.0 is fixed (SPS level_idc=40, the same stream shape as a real iPhone): when not fixed the encoder picks from
@@ -492,19 +492,32 @@ class VideoSender(
                 // The smartBox's hardware decoder showed black for a non-Baseline stream and
                 // displayed Baseline (profile 66) in the reference field run; ask for it explicitly.
                 adapterMode -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                magicCarLinkCompat && !clarityFirst ->
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                 attempt.high -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
             }
             if (attempt.level4) {
-                if (!attempt.hevc) setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel4)
+                if (!attempt.hevc) {
+                    setInteger(
+                        MediaFormat.KEY_LEVEL,
+                        if (magicCarLinkCompat) {
+                            MediaCodecInfo.CodecProfileLevel.AVCLevel31
+                        } else {
+                            MediaCodecInfo.CodecProfileLevel.AVCLevel4
+                        },
+                    )
+                }
                 // QP floor: once quality is good enough, do not spend more bits. 2026-11-20 WinPlay: with only the Google Maps
                 // location dot moving on the dashboard the Qualcomm encoder still used the full 16.6Mbps budget
                 // (16~30KB per frame, re-refining the whole
                 // screen), while a real iPhone spends ~3KB per frame on the same animation. A floor of 20/22 keeps
                 // text sharp; encoders that do not support it ignore it.
                 // The "fully automatic" plan omits it, kept as the way out if some encoder rejects configure because of it.
-                setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, QP_I_MIN)
-                setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, QP_P_MIN)
-                setInteger(MediaFormat.KEY_VIDEO_QP_B_MIN, QP_P_MIN)
+                val qpIMin = if (magicCarLinkCompat) MAGIC_CAR_LINK_QP_MIN else QP_I_MIN
+                val qpPMin = if (magicCarLinkCompat) MAGIC_CAR_LINK_QP_MIN else QP_P_MIN
+                setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, qpIMin)
+                setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, qpPMin)
+                setInteger(MediaFormat.KEY_VIDEO_QP_B_MIN, qpPMin)
                 // Low-latency hints: realtime priority, encoder buffers at most 1 frame (no multi-frame lookahead),
                 // compute supplied for the target frame rate.
                 // All are hints; encoders that do not support them ignore them.
@@ -697,9 +710,19 @@ class VideoSender(
                 RePrimeGate.Decision.SEND_WITH_CONFIG_TIMEOUT,
                 -> {
                     lastConfigMessage?.let { message ->
-                        if (iphoneHevc || magicCarLinkCompat) writeNtpNow(message)
-                        output.write(message)
-                        output.flush()
+                        if (magicCarLinkCompat) {
+                            val pre = message.copyOf()
+                            pre[6] = 0x56
+                            writeNtpNow(pre)
+                            output.write(pre)
+                            writeNtpNow(message)
+                            output.write(message)
+                            output.flush()
+                        } else {
+                            if (iphoneHevc) writeNtpNow(message)
+                            output.write(message)
+                            output.flush()
+                        }
                         openingFrame = true
                     }
                     log(
@@ -723,6 +746,10 @@ class VideoSender(
         if (magicCarLinkCompat && syncFrame) {
             if (!openingFrame) {
                 lastConfigMessage?.let { message ->
+                    val pre = message.copyOf()
+                    pre[6] = 0x56
+                    writeNtp(pre, frameNanos)
+                    output.write(pre)
                     writeNtp(message, frameNanos)
                     output.write(message)
                     output.flush()
@@ -767,8 +794,8 @@ class VideoSender(
             mguRefreshRequested = true
             log("VIDEO: BMW MGU-35-P content refresh after frame $framesSent requested=${requestKeyFrame()}")
         }
-        if (syncFrame && vwAvc && keyFramesSent <= 12) {
-            log("VIDEO: VW4211 H.264 key frame #$keyFramesSent sent (frame=$framesSent bytes=${plain.size})")
+        if (syncFrame && (vwAvc || magicCarLinkCompat) && keyFramesSent <= 12) {
+            log("VIDEO: ${if (magicCarLinkCompat) "Magic-Car-Link" else "VW4211"} H.264 key frame #$keyFramesSent sent (frame=$framesSent bytes=${plain.size})")
         }
         // Log throttling: every I-frame used to log a line (1 line/s, and logging was a synchronous disk write).
         // Now only the first few frames, once every 150 frames and once every 20 I-frames (enough to see bitrate and I-frame size).
@@ -855,6 +882,9 @@ class VideoSender(
          * so this is now 30s, leaving only a very cheap backstop (worst case 30s self-heal for a car that never requests key frames).
          */
         private const val KEYFRAME_INTERVAL_S = 30
+        /** CarlinKit UC2W (Magic-Car-Link-1.00): keep 1280x720 IDRs ~20-40KB (iPhone ~24-26KB) under CarLife HU decoder buffer ceiling. */
+        private const val MAGIC_CAR_LINK_BITRATE = 2_000_000
+        private const val MAGIC_CAR_LINK_QP_MIN = 26
 
         /** Upper bound for the video data-port send buffer (see [openDataPort]). */
         private const val SEND_BUFFER_BYTES = 256 * 1024
