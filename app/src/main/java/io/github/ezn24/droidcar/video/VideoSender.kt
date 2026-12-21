@@ -422,6 +422,11 @@ class VideoSender(
                         continue
                     }
 
+                    index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        runCatching { log("VIDEO: encoder outputFormat=${codec.outputFormat}") }
+                        continue
+                    }
+
                     index >= 0 -> {
                         val buffer = codec.getOutputBuffer(index) ?: continue
                         val flags = bufferInfo.flags
@@ -814,12 +819,25 @@ class VideoSender(
             log("VIDEO: BMW MGU-35-P content refresh after frame $framesSent requested=${requestKeyFrame()}")
         }
         if (syncFrame && (vwAvc || magicCarLinkCompat) && keyFramesSent <= 12) {
-            log("VIDEO: ${if (magicCarLinkCompat) "Magic-Car-Link" else "VW4211"} H.264 key frame #$keyFramesSent sent (frame=$framesSent bytes=${plain.size})")
+            val headHex = plain.take(16).joinToString(" ") { "%02x".format(it) }
+            val hdr8 = header.take(8).joinToString(" ") { "%02x".format(it) }
+            log(
+                "VIDEO: ${if (magicCarLinkCompat) "Magic-Car-Link" else "VW4211"} H.264 key frame #$keyFramesSent sent " +
+                    "(frame=$framesSent bytes=${plain.size} hdr8=[$hdr8] plain16=[$headHex])",
+            )
         }
         // Log throttling: every I-frame used to log a line (1 line/s, and logging was a synchronous disk write).
         // Now only the first few frames, once every 150 frames and once every 20 I-frames (enough to see bitrate and I-frame size).
-        if (framesSent <= 3 || framesSent % 150 == 0L || (syncFrame && keyFramesSent % 20 == 1L)) {
-            log("VIDEO: frame #$framesSent ${plain.size}B${if (syncFrame) " (key #$keyFramesSent)" else ""} sent")
+        if (framesSent <= 5 || framesSent % 150 == 0L || (syncFrame && keyFramesSent % 20 == 1L)) {
+            val extra =
+                if (framesSent <= 5) {
+                    val headHex = plain.take(12).joinToString(" ") { "%02x".format(it) }
+                    val hdr8 = header.take(8).joinToString(" ") { "%02x".format(it) }
+                    " hdr8=[$hdr8] plain12=[$headHex]"
+                } else {
+                    ""
+                }
+            log("VIDEO: frame #$framesSent ${plain.size}B${if (syncFrame) " (key #$keyFramesSent)" else ""} sent$extra")
         }
     }
 
