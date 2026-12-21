@@ -142,6 +142,10 @@ class VideoSender(
     /** Last VideoConfig message (header + avcC), resent in front of a re-prime IDR. */
     @Volatile
     private var lastConfigMessage: ByteArray? = null
+
+    /** Magic-Car-Link: length-prefixed [SPS][PPS] prepended inline before every IDR so UC2W emits Annex-B SPS/PPS to CarLife. */
+    @Volatile
+    private var magicInlineSpsPps: ByteArray? = null
     private var rePrimeDropped = 0
 
     /** AES-CTR keystream instance: state must continue across frames (a fresh one per frame makes the peer decrypt garbage). */
@@ -224,18 +228,8 @@ class VideoSender(
                 stop()
                 return false
             }
-            val useSwEncoder = magicCarLinkCompat && !clarityFirst
-            val bitrate =
-                when {
-                    useSwEncoder -> MAGIC_CAR_LINK_SW_BITRATE
-                    magicCarLinkCompat -> MAGIC_CAR_LINK_HW_BITRATE
-                    else -> encoderBitrate(width, height, targetFps)
-                }
-            log(
-                "VIDEO: starting encoder ${width}x$height@$targetFps ${"%.1f".format(bitrate / 1e6)}Mbps" +
-                    (if (useSwEncoder) " [Magic-Car-Link SW c2.android.avc.encoder]" else "") +
-                    " (port connected)",
-            )
+            val bitrate = if (magicCarLinkCompat) MAGIC_CAR_LINK_BITRATE else encoderBitrate(width, height, targetFps)
+            log("VIDEO: starting encoder ${width}x$height@$targetFps ${"%.1f".format(bitrate / 1e6)}Mbps (port connected)")
 
             // Tried in order: [High (clarity first) + level 4.0] -> [level 4.0] -> [fully automatic].
             // Level 4.0 is fixed (SPS level_idc=40, the same stream shape as a real iPhone): when not fixed the encoder picks from
@@ -256,13 +250,7 @@ class VideoSender(
             var chosen: EncoderAttempt? = null
             var chosenCbr = false
             for (attempt in attempts) {
-                val candidate =
-                    if (useSwEncoder && !attempt.hevc && attempt.level4) {
-                        runCatching { MediaCodec.createByCodecName("c2.android.avc.encoder") }.getOrNull()
-                            ?: runCatching { MediaCodec.createEncoderByType(attempt.mime) }.getOrNull()
-                    } else {
-                        runCatching { MediaCodec.createEncoderByType(attempt.mime) }.getOrNull()
-                    }
+                val candidate = runCatching { MediaCodec.createEncoderByType(attempt.mime) }.getOrNull()
                 if (candidate == null) {
                     log("VIDEO: no ${attempt.mime} encoder - degrading")
                     continue
@@ -610,6 +598,17 @@ class VideoSender(
         }
         // Patch level_idc to 4.0 (or force 3.1 for Magic-Car-Link-1.00 / UC2W)
         val sps = if (magicCarLinkCompat) forceSpsLevel31(rawSps) else patchSpsLevel(rawSps)
+        if (magicCarLinkCompat) {
+            val inline = ByteArrayOutputStream(8 + sps.size + pps.size)
+            for (nal in arrayOf(sps, pps)) {
+                inline.write((nal.size ushr 24) and 0xFF)
+                inline.write((nal.size ushr 16) and 0xFF)
+                inline.write((nal.size ushr 8) and 0xFF)
+                inline.write(nal.size and 0xFF)
+                inline.write(nal)
+            }
+            magicInlineSpsPps = inline.toByteArray()
+        }
         val avcc = ByteArrayOutputStream(8 + sps.size + pps.size)
         avcc.write(1)
         avcc.write(sps[1].toInt()) // profile
@@ -752,7 +751,15 @@ class VideoSender(
                 }
             }
         }
-        val plain = inspected ?: payload() ?: return
+        val rawPlain = inspected ?: payload() ?: return
+        val plain =
+            if (magicCarLinkCompat && syncFrame && magicInlineSpsPps != null &&
+                !(rawPlain.size >= 5 && (rawPlain[4].toInt() and 0x1F) == 7)
+            ) {
+                magicInlineSpsPps!! + rawPlain
+            } else {
+                rawPlain
+            }
 
         // Encryption mode is chosen by the session's et (catplay ScreenFrameCodec):
         //  - ChaCha: header is the AAD, body length includes the 16B tag;
@@ -900,10 +907,9 @@ class VideoSender(
          * so this is now 30s, leaving only a very cheap backstop (worst case 30s self-heal for a car that never requests key frames).
          */
         private const val KEYFRAME_INTERVAL_S = 30
-        /** CarlinKit UC2W (Magic-Car-Link-1.00): keep 1280x720 IDRs ~20-40KB (iPhone ~24-26KB) under CarLife HU decoder buffer ceiling. */
-        private const val MAGIC_CAR_LINK_SW_BITRATE = 1_500_000
-        private const val MAGIC_CAR_LINK_HW_BITRATE = 1_000_000
-        private const val MAGIC_CAR_LINK_QP_MIN = 34
+        /** CarlinKit UC2W (Magic-Car-Link-1.00): crisp 3.5Mbps CBR L3.1 with inline SPS/PPS in every IDR. */
+        private const val MAGIC_CAR_LINK_BITRATE = 3_500_000
+        private const val MAGIC_CAR_LINK_QP_MIN = 22
 
         /** Upper bound for the video data-port send buffer (see [openDataPort]). */
         private const val SEND_BUFFER_BYTES = 256 * 1024
