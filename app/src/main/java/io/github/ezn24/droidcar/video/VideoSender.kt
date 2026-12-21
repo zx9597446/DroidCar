@@ -224,8 +224,18 @@ class VideoSender(
                 stop()
                 return false
             }
-            val bitrate = if (magicCarLinkCompat) MAGIC_CAR_LINK_BITRATE else encoderBitrate(width, height, targetFps)
-            log("VIDEO: starting encoder ${width}x$height@$targetFps ${"%.1f".format(bitrate / 1e6)}Mbps (port connected)")
+            val useSwEncoder = magicCarLinkCompat && !clarityFirst
+            val bitrate =
+                when {
+                    useSwEncoder -> MAGIC_CAR_LINK_SW_BITRATE
+                    magicCarLinkCompat -> MAGIC_CAR_LINK_HW_BITRATE
+                    else -> encoderBitrate(width, height, targetFps)
+                }
+            log(
+                "VIDEO: starting encoder ${width}x$height@$targetFps ${"%.1f".format(bitrate / 1e6)}Mbps" +
+                    (if (useSwEncoder) " [Magic-Car-Link SW c2.android.avc.encoder]" else "") +
+                    " (port connected)",
+            )
 
             // Tried in order: [High (clarity first) + level 4.0] -> [level 4.0] -> [fully automatic].
             // Level 4.0 is fixed (SPS level_idc=40, the same stream shape as a real iPhone): when not fixed the encoder picks from
@@ -246,7 +256,13 @@ class VideoSender(
             var chosen: EncoderAttempt? = null
             var chosenCbr = false
             for (attempt in attempts) {
-                val candidate = runCatching { MediaCodec.createEncoderByType(attempt.mime) }.getOrNull()
+                val candidate =
+                    if (useSwEncoder && !attempt.hevc && attempt.level4) {
+                        runCatching { MediaCodec.createByCodecName("c2.android.avc.encoder") }.getOrNull()
+                            ?: runCatching { MediaCodec.createEncoderByType(attempt.mime) }.getOrNull()
+                    } else {
+                        runCatching { MediaCodec.createEncoderByType(attempt.mime) }.getOrNull()
+                    }
                 if (candidate == null) {
                     log("VIDEO: no ${attempt.mime} encoder - degrading")
                     continue
@@ -285,10 +301,12 @@ class VideoSender(
                 log("VIDEO: HEVC encoder unavailable - falling back to H.264 for this session")
                 useHevc = false
             }
+            val loggedQpI = if (magicCarLinkCompat) MAGIC_CAR_LINK_QP_MIN else QP_I_MIN
+            val loggedQpP = if (magicCarLinkCompat) MAGIC_CAR_LINK_QP_MIN else QP_P_MIN
             log(
                 "VIDEO: quality scale=$scalePercent% canvas=${width}x$height@$targetFps " +
                     "bitrate=${"%.1f".format(chosen.bitrateFrom(bitrate) / 1e6)}Mbps " +
-                    "requested=${chosen.label}${if (chosen.level4) " QPmin=$QP_I_MIN/$QP_P_MIN" else ""} " +
+                    "requested=${chosen.label}${if (chosen.level4) " QPmin=$loggedQpI/$loggedQpP" else ""} " +
                     "rate-control=${if (chosenCbr) "CBR" else "default(VBR)"} " +
                     "encoder=${codec.name} clarityFirst=$clarityFirst" +
                     " (actual profile/level: see the VideoConfig line: 66=Baseline 77=Main 100=High)",
@@ -883,8 +901,9 @@ class VideoSender(
          */
         private const val KEYFRAME_INTERVAL_S = 30
         /** CarlinKit UC2W (Magic-Car-Link-1.00): keep 1280x720 IDRs ~20-40KB (iPhone ~24-26KB) under CarLife HU decoder buffer ceiling. */
-        private const val MAGIC_CAR_LINK_BITRATE = 2_000_000
-        private const val MAGIC_CAR_LINK_QP_MIN = 26
+        private const val MAGIC_CAR_LINK_SW_BITRATE = 1_500_000
+        private const val MAGIC_CAR_LINK_HW_BITRATE = 1_000_000
+        private const val MAGIC_CAR_LINK_QP_MIN = 34
 
         /** Upper bound for the video data-port send buffer (see [openDataPort]). */
         private const val SEND_BUFFER_BYTES = 256 * 1024
