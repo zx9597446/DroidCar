@@ -87,7 +87,8 @@ class VideoSender(
 ) {
     /** HEVC actually in use (becomes false when the encoder is unavailable and we fall back to H.264). */
     @Volatile
-    private var useHevc = (hevc || iphoneHevcView != null) && !AdapterMode.active
+    private var useHevc = (hevc || iphoneHevcView != null) && !AdapterMode.active &&
+        receiverModel?.contains("Magic-Car-Link", ignoreCase = true) != true
 
     private val width: Int = (width / 2) * 2
     private val height: Int = (height / 2) * 2
@@ -120,6 +121,9 @@ class VideoSender(
     /** Wireless-adapter session (decided per connection before the sender is built). */
     private val adapterMode = AdapterMode.active
 
+    /** CarlinKit UC2W / Magic-Car-Link-1.00 (AirPlay/210.81): requires iPhone H.264 VideoConfig (0x0116) + 0x1000 keyframes. */
+    private val magicCarLinkCompat = receiverModel?.contains("Magic-Car-Link", ignoreCase = true) == true
+
     /** The iPhone's HEVC form is in use (off again if the encoder fell back to H.264). */
     private val iphoneHevc: Boolean get() = iphoneHevcView != null && useHevc
 
@@ -127,7 +131,7 @@ class VideoSender(
     private val vwModel = RePrimeGate.needsVwConfig(receiverModel, false)
     internal val avc: Boolean get() = !useHevc
     private val vwAvc: Boolean get() = vwModel && avc
-    private val resendsConfig: Boolean get() = adapterMode || iphoneHevc || vwAvc
+    private val resendsConfig: Boolean get() = adapterMode || iphoneHevc || vwAvc || magicCarLinkCompat
 
     /** The next frame is the first one after a VideoConfig (marked in its header in the iPhone form). */
     private var openingFrame = false
@@ -573,8 +577,8 @@ class VideoSender(
             log("VIDEO: csd lacks SPS/PPS (${nalUnits.size} NALs), skipping config")
             return
         }
-        // Patch level_idc to 4.0 (the SPS embedded in key frames is patched too, see sendVideoFrame)
-        val sps = patchSpsLevel(rawSps)
+        // Patch level_idc to 4.0 (or force 3.1 for Magic-Car-Link-1.00 / UC2W)
+        val sps = if (magicCarLinkCompat) forceSpsLevel31(rawSps) else patchSpsLevel(rawSps)
         val avcc = ByteArrayOutputStream(8 + sps.size + pps.size)
         avcc.write(1)
         avcc.write(sps[1].toInt()) // profile
@@ -598,17 +602,24 @@ class VideoSender(
         // The old code wrote none of the three; DiPlay/WinPlay read only the body and do not check the header, so the
         // test bench was always fine
         // while a real car (Audi 4851) went black (2026-10-19 user log).
-        val header = buildVideoConfigHeader(body.size, width, height)
+        val header =
+            if (magicCarLinkCompat) {
+                buildMagicCarLinkConfigHeader(body.size, width, height).also { writeNtpNow(it) }
+            } else {
+                buildVideoConfigHeader(body.size, width, height)
+            }
         output.write(header)
         output.write(body)
         output.flush()
         configSent = true
         framesDroppedBeforeConfig = 0
+        if (magicCarLinkCompat) openingFrame = true
         if (resendsConfig) lastConfigMessage = header + body
         log(
             "VIDEO: OK VideoConfig sent avcC=${body.size}B (SPS ${sps.size}B/PPS ${pps.size}B, " +
                 "profile=${sps[1].toInt() and 0xFF} level=${sps[3].toInt() and 0xFF} " +
-                "flags=0x%02x ${width}x$height)".format(header[6].toInt() and 0xFF) +
+                "flags=0x%02x%02x ${width}x$height)".format(header[7].toInt() and 0xFF, header[6].toInt() and 0xFF) +
+                (if (magicCarLinkCompat) " [Magic-Car-Link]" else "") +
                 "\n  -> first 24 header bytes=" + header.take(24).joinToString(" ") { "%02x".format(it) },
         )
     }
@@ -669,7 +680,7 @@ class VideoSender(
         fun payload(): ByteArray? {
             val bytes = ByteArray(size)
             buffer.get(bytes)
-            return annexBToLengthPrefixed(bytes, patchH264Level = !useHevc, hevcSlicesOnly = iphoneHevc)
+            return annexBToLengthPrefixed(bytes, patchH264Level = !useHevc && !magicCarLinkCompat, hevcSlicesOnly = iphoneHevc)
         }
 
         // VW4211 needs a real IDR. Preserve the original early-drop path for all other receivers.
@@ -686,7 +697,7 @@ class VideoSender(
                 RePrimeGate.Decision.SEND_WITH_CONFIG_TIMEOUT,
                 -> {
                     lastConfigMessage?.let { message ->
-                        if (iphoneHevc) writeNtpNow(message)
+                        if (iphoneHevc || magicCarLinkCompat) writeNtpNow(message)
                         output.write(message)
                         output.flush()
                         openingFrame = true
@@ -708,12 +719,26 @@ class VideoSender(
         // keepAlive/config frames are unencrypted in both modes. The header may be built only once: ChaCha's AAD
         // must be the exact 128 bytes sent (rebuilding it would carry a different timestamp and the peer's decryption
         // would necessarily fail).
+        val frameNanos = System.nanoTime()
+        if (magicCarLinkCompat && syncFrame) {
+            if (!openingFrame) {
+                lastConfigMessage?.let { message ->
+                    writeNtp(message, frameNanos)
+                    output.write(message)
+                    output.flush()
+                }
+            }
+            openingFrame = false
+        }
         val header =
             buildHeader(
                 OP_FRAME,
                 if (frameCipher is StreamFrameCipher.ChaCha) plain.size + TAG_SIZE else plain.size,
+                frameNanos,
             )
-        if (openingFrame) {
+        if (magicCarLinkCompat && syncFrame) {
+            header[5] = OPENING_FRAME
+        } else if (openingFrame) {
             openingFrame = false
             if (iphoneHevc) header[5] = OPENING_FRAME
         }
@@ -756,26 +781,34 @@ class VideoSender(
     private fun buildHeader(
         opcode: Int,
         bodyLength: Int,
+        nanos: Long = System.nanoTime(),
     ): ByteArray {
         val header = ByteArray(HEADER_LEN)
         header[0] = (bodyLength and 0xFF).toByte()
         header[1] = ((bodyLength ushr 8) and 0xFF).toByte()
         header[2] = ((bodyLength ushr 16) and 0xFF).toByte()
         header[3] = ((bodyLength ushr 24) and 0xFF).toByte()
-        header[4] = opcode.toByte()
-        writeNtpNow(header)
+        header[4] = (opcode and 0xFF).toByte()
+        header[5] = ((opcode ushr 8) and 0xFF).toByte()
+        writeNtp(header, nanos)
         return header
     }
 
-    /** Header offset 8: the current time as NTP 32.32 LE, on the clock all frames use. */
-    private fun writeNtpNow(header: ByteArray) {
-        val nanos = System.nanoTime()
+    /** Header offset 8: [nanos] as NTP 32.32 LE, on the clock all frames use. */
+    private fun writeNtpNow(header: ByteArray) = writeNtp(header, System.nanoTime())
+
+    private fun writeNtp(header: ByteArray, nanos: Long) {
         val seconds = nanos / 1_000_000_000L
         val fraction = ((nanos % 1_000_000_000L) shl 32) / 1_000_000_000L
         val ntp = (seconds shl 32) or fraction
         for (index in 0 until 8) {
             header[8 + index] = ((ntp ushr (8 * index)) and 0xFF).toByte()
         }
+    }
+
+    private fun forceSpsLevel31(sps: ByteArray): ByteArray {
+        if (sps.size < 4 || (sps[3].toInt() and 0xFF) == 31) return sps
+        return sps.copyOf().also { it[3] = 31.toByte() }
     }
 
     /** Splits an AnnexB stream into a NAL list by 00 00 00 01 / 00 00 01 start codes. */
@@ -950,6 +983,25 @@ class VideoSender(
                 writeLittleEndianFloat(header, 8 + 8 * (param + 1), view.width.toFloat())
                 writeLittleEndianFloat(header, 8 + 8 * (param + 1) + 4, view.height.toFloat())
             }
+            return header
+        }
+
+        /**
+         * VideoConfig header for CarlinKit UC2W / Magic-Car-Link-1.00 (iPhone H.264 AirPlay/210.81 form):
+         * flags = 0x0116, (width, height) f32 LE at offsets 16, 40, 56; NTP timestamp written at send time.
+         */
+        internal fun buildMagicCarLinkConfigHeader(
+            bodySize: Int,
+            width: Int,
+            height: Int,
+        ): ByteArray {
+            val header = buildVideoConfigHeader(bodySize, width, height)
+            header[6] = 0x16
+            header[7] = 0x01
+            writeLittleEndianFloat(header, 40, width.toFloat())
+            writeLittleEndianFloat(header, 44, height.toFloat())
+            writeLittleEndianFloat(header, 56, width.toFloat())
+            writeLittleEndianFloat(header, 60, height.toFloat())
             return header
         }
 
