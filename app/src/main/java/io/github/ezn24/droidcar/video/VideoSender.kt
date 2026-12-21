@@ -143,9 +143,6 @@ class VideoSender(
     @Volatile
     private var lastConfigMessage: ByteArray? = null
 
-    /** Magic-Car-Link: length-prefixed [SPS][PPS] prepended inline before every IDR so UC2W emits Annex-B SPS/PPS to CarLife. */
-    @Volatile
-    private var magicInlineSpsPps: ByteArray? = null
     private var rePrimeDropped = 0
 
     /** AES-CTR keystream instance: state must continue across frames (a fresh one per frame makes the peer decrypt garbage). */
@@ -597,19 +594,19 @@ class VideoSender(
             return
         }
         // Patch level_idc to 4.0 (or force 3.1 for Magic-Car-Link-1.00 / UC2W)
-        val sps = if (magicCarLinkCompat) forceSpsLevel31(rawSps) else patchSpsLevel(rawSps)
-        if (magicCarLinkCompat) {
-            val inline = ByteArrayOutputStream(8 + sps.size + pps.size)
-            for (nal in arrayOf(sps, pps)) {
-                inline.write((nal.size ushr 24) and 0xFF)
-                inline.write((nal.size ushr 16) and 0xFF)
-                inline.write((nal.size ushr 8) and 0xFF)
-                inline.write(nal.size and 0xFF)
-                inline.write(nal)
+        val sps =
+            if (magicCarLinkCompat) {
+                forceSpsLevel31(rawSps).copyOf().also { it[0] = ((it[0].toInt() and 0x1F) or 0x20).toByte() }
+            } else {
+                patchSpsLevel(rawSps)
             }
-            magicInlineSpsPps = inline.toByteArray()
-        }
-        val avcc = ByteArrayOutputStream(8 + sps.size + pps.size)
+        val ppsOut =
+            if (magicCarLinkCompat) {
+                pps.copyOf().also { it[0] = ((it[0].toInt() and 0x1F) or 0x20).toByte() }
+            } else {
+                pps
+            }
+        val avcc = ByteArrayOutputStream(12 + sps.size + ppsOut.size)
         avcc.write(1)
         avcc.write(sps[1].toInt()) // profile
         avcc.write(sps[2].toInt()) // compat
@@ -620,9 +617,13 @@ class VideoSender(
         avcc.write(sps.size and 0xFF)
         avcc.write(sps)
         avcc.write(1)
-        avcc.write((pps.size ushr 8) and 0xFF)
-        avcc.write(pps.size and 0xFF)
-        avcc.write(pps)
+        avcc.write((ppsOut.size ushr 8) and 0xFF)
+        avcc.write(ppsOut.size and 0xFF)
+        avcc.write(ppsOut)
+        if (magicCarLinkCompat) {
+            // iPhone AirPlay/210.81 VideoConfig appends a 4-byte trailer (02 00 00 00) after avcC.
+            avcc.write(byteArrayOf(0x02, 0x00, 0x00, 0x00))
+        }
         val body = avcc.toByteArray()
         // The header must match catplay `ScreenFrame::config`, otherwise some head units (Audi/DELPHI field test:
         // connection and touch fine, car screen all black) parse later encrypted frames as plaintext NALs -> decode failure:
@@ -646,11 +647,12 @@ class VideoSender(
         if (magicCarLinkCompat) openingFrame = true
         if (resendsConfig) lastConfigMessage = header + body
         log(
-            "VIDEO: OK VideoConfig sent avcC=${body.size}B (SPS ${sps.size}B/PPS ${pps.size}B, " +
+            "VIDEO: OK VideoConfig sent avcC=${body.size}B (SPS ${sps.size}B/PPS ${ppsOut.size}B, " +
                 "profile=${sps[1].toInt() and 0xFF} level=${sps[3].toInt() and 0xFF} " +
                 "flags=0x%02x%02x ${width}x$height)".format(header[7].toInt() and 0xFF, header[6].toInt() and 0xFF) +
                 (if (magicCarLinkCompat) " [Magic-Car-Link]" else "") +
-                "\n  -> first 24 header bytes=" + header.take(24).joinToString(" ") { "%02x".format(it) },
+                "\n  -> first 24 header bytes=" + header.take(24).joinToString(" ") { "%02x".format(it) } +
+                "\n  -> body=" + body.joinToString(" ") { "%02x".format(it) },
         )
     }
 
@@ -751,15 +753,7 @@ class VideoSender(
                 }
             }
         }
-        val rawPlain = inspected ?: payload() ?: return
-        val plain =
-            if (magicCarLinkCompat && syncFrame && magicInlineSpsPps != null &&
-                !(rawPlain.size >= 5 && (rawPlain[4].toInt() and 0x1F) == 7)
-            ) {
-                magicInlineSpsPps!! + rawPlain
-            } else {
-                rawPlain
-            }
+        val plain = inspected ?: payload() ?: return
 
         // Encryption mode is chosen by the session's et (catplay ScreenFrameCodec):
         //  - ChaCha: header is the AAD, body length includes the 16B tag;
@@ -907,9 +901,9 @@ class VideoSender(
          * so this is now 30s, leaving only a very cheap backstop (worst case 30s self-heal for a car that never requests key frames).
          */
         private const val KEYFRAME_INTERVAL_S = 30
-        /** CarlinKit UC2W (Magic-Car-Link-1.00): crisp 3.5Mbps CBR L3.1 with inline SPS/PPS in every IDR. */
-        private const val MAGIC_CAR_LINK_BITRATE = 3_500_000
-        private const val MAGIC_CAR_LINK_QP_MIN = 22
+        /** CarlinKit UC2W (Magic-Car-Link-1.00): 2.5Mbps CBR L3.1, iPhone VideoConfig (0x27/0x28 + 02 00 00 00 trailer), single-NAL OP_FRAME. */
+        private const val MAGIC_CAR_LINK_BITRATE = 2_500_000
+        private const val MAGIC_CAR_LINK_QP_MIN = 26
 
         /** Upper bound for the video data-port send buffer (see [openDataPort]). */
         private const val SEND_BUFFER_BYTES = 256 * 1024
