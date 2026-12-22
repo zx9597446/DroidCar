@@ -608,43 +608,35 @@ class VideoSender(
         // Patch level_idc to 4.0 (or force 3.1 for Magic-Car-Link-1.00 / UC2W)
         val sps =
             if (magicCarLinkCompat) {
-                forceSpsLevel31(rawSps).copyOf().also { it[0] = 0x67.toByte() }
+                forceSpsLevel31(rawSps).copyOf().also { it[0] = ((it[0].toInt() and 0x1F) or 0x20).toByte() }
             } else {
                 patchSpsLevel(rawSps)
             }
         val ppsOut =
             if (magicCarLinkCompat) {
-                pps.copyOf().also { it[0] = 0x68.toByte() }
+                pps.copyOf().also { it[0] = ((it[0].toInt() and 0x1F) or 0x20).toByte() }
             } else {
                 pps
             }
-        val body =
-            if (magicCarLinkCompat) {
-                // UC2W forwards VideoConfig (OP_CONFIG) body verbatim onto CarLife port 8240 without avcC->Annex-B conversion.
-                // Send Annex-B 00 00 00 01 67 <SPS> 00 00 00 01 68 <PPS> so the CarLife head unit decoder receives valid SPS/PPS.
-                ByteArrayOutputStream(8 + sps.size + ppsOut.size).apply {
-                    write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
-                    write(sps)
-                    write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
-                    write(ppsOut)
-                }.toByteArray()
-            } else {
-                val avcc = ByteArrayOutputStream(12 + sps.size + ppsOut.size)
-                avcc.write(1)
-                avcc.write(sps[1].toInt()) // profile
-                avcc.write(sps[2].toInt()) // compat
-                avcc.write(sps[3].toInt()) // level
-                avcc.write(0xFF) // 6 reserved bits + 2-bit length size - 1 (4 bytes)
-                avcc.write(0xE1) // 3 reserved bits + 5-bit SPS count
-                avcc.write((sps.size ushr 8) and 0xFF)
-                avcc.write(sps.size and 0xFF)
-                avcc.write(sps)
-                avcc.write(1)
-                avcc.write((ppsOut.size ushr 8) and 0xFF)
-                avcc.write(ppsOut.size and 0xFF)
-                avcc.write(ppsOut)
-                avcc.toByteArray()
-            }
+        val avcc = ByteArrayOutputStream(12 + sps.size + ppsOut.size)
+        avcc.write(1)
+        avcc.write(sps[1].toInt()) // profile
+        avcc.write(sps[2].toInt()) // compat
+        avcc.write(sps[3].toInt()) // level
+        avcc.write(0xFF) // 6 reserved bits + 2-bit length size - 1 (4 bytes)
+        avcc.write(0xE1) // 3 reserved bits + 5-bit SPS count
+        avcc.write((sps.size ushr 8) and 0xFF)
+        avcc.write(sps.size and 0xFF)
+        avcc.write(sps)
+        avcc.write(1)
+        avcc.write((ppsOut.size ushr 8) and 0xFF)
+        avcc.write(ppsOut.size and 0xFF)
+        avcc.write(ppsOut)
+        if (magicCarLinkCompat) {
+            // iPhone AirPlay/210.81 VideoConfig appends a 4-byte trailer (02 00 00 00) after avcC.
+            avcc.write(byteArrayOf(0x02, 0x00, 0x00, 0x00))
+        }
+        val body = avcc.toByteArray()
         // The header must match catplay `ScreenFrame::config`, otherwise some head units (Audi/DELPHI field test:
         // connection and touch fine, car screen all black) parse later encrypted frames as plaintext NALs -> decode failure:
         //  - small_param[1] |= ScreenFlag::Encrypted(0x04): declares "video frames are encrypted"
@@ -666,8 +658,9 @@ class VideoSender(
         framesDroppedBeforeConfig = 0
         if (magicCarLinkCompat) {
             openingFrame = true
-            lastMagicSpsNal = sps.copyOf().also { it[0] = 0x67.toByte() }
-            lastMagicPpsNal = ppsOut.copyOf().also { it[0] = 0x68.toByte() }
+            // Use 0x27 / 0x28 (nal_ref_idc=1, matching real iPhone) to bypass UC2W's 0x67 17-byte strip bug.
+            lastMagicSpsNal = sps.copyOf().also { it[0] = 0x27.toByte() }
+            lastMagicPpsNal = ppsOut.copyOf().also { it[0] = 0x28.toByte() }
         }
         if (resendsConfig) lastConfigMessage = header + body
         log(
@@ -799,6 +792,15 @@ class VideoSender(
                 }
             }
             openingFrame = false
+            val spsNal = lastMagicSpsNal
+            val ppsNal = lastMagicPpsNal
+            if (spsNal != null && ppsNal != null) {
+                sendSingleNalOpFrame(spsNal, frameNanos, output)
+                sendSingleNalOpFrame(ppsNal, frameNanos, output)
+                if (keyFramesSent < 5) {
+                    log("VIDEO: Magic-Car-Link sent separate 0x27 SPS(${spsNal.size}B) + 0x28 PPS(${ppsNal.size}B) OP_FRAME before key #${keyFramesSent + 1}")
+                }
+            }
         }
         val header =
             buildHeader(
