@@ -658,17 +658,16 @@ class VideoSender(
         framesDroppedBeforeConfig = 0
         if (magicCarLinkCompat) {
             openingFrame = true
-            // Pack AUD (09 f0) + Annex-B SPS (0x67) + Annex-B PPS (0x68) into one payload whose leading NAL is AUD (type 9).
-            // UC2W checks the first 4B length prefix (matches total payload) and only strips 17B when nal_type == 7,
-            // so leading with AUD bypasses UC2W's SPS chopper and emits clean Annex-B AUD + SPS + PPS before every IDR.
+            // Pack AUD (09 f0) + 3-byte Annex-B SPS (00 00 01 67) + 3-byte Annex-B PPS (00 00 01 68)
+            // so there is NO 4-byte 00 00 00 01 start code inside the payload for UC2W's scanner to strip.
             val sps67 = sps.copyOf().also { it[0] = 0x67.toByte() }
             val pps68 = ppsOut.copyOf().also { it[0] = 0x68.toByte() }
             lastMagicSpsNal =
-                ByteArrayOutputStream(2 + 4 + sps67.size + 4 + pps68.size).apply {
+                ByteArrayOutputStream(2 + 3 + sps67.size + 3 + pps68.size).apply {
                     write(byteArrayOf(0x09, 0xF0.toByte()))
-                    write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
+                    write(byteArrayOf(0x00, 0x00, 0x01))
                     write(sps67)
-                    write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
+                    write(byteArrayOf(0x00, 0x00, 0x01))
                     write(pps68)
                 }.toByteArray()
             lastMagicPpsNal = null
