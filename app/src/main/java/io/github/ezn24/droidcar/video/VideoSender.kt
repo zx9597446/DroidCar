@@ -143,12 +143,9 @@ class VideoSender(
     @Volatile
     private var lastConfigMessage: ByteArray? = null
 
-    /** Magic-Car-Link-1.00 / UC2W: raw SPS/PPS NALs (0x67/0x68, L3.1) sent as separate single-NAL OP_FRAMEs before each IDR. */
+    /** Magic-Car-Link-1.00 / UC2W: zero-copy CABAC slice-header rewriter matching UC2W idle SPS/PPS. */
     @Volatile
-    private var lastMagicSpsNal: ByteArray? = null
-
-    @Volatile
-    private var lastMagicPpsNal: ByteArray? = null
+    private var magicSliceRewriter: MagicCarLinkSliceRewriter? = null
 
     private var rePrimeDropped = 0
 
@@ -618,25 +615,38 @@ class VideoSender(
             } else {
                 pps
             }
-        val avcc = ByteArrayOutputStream(12 + sps.size + ppsOut.size)
-        avcc.write(1)
-        avcc.write(sps[1].toInt()) // profile
-        avcc.write(sps[2].toInt()) // compat
-        avcc.write(sps[3].toInt()) // level
-        avcc.write(0xFF) // 6 reserved bits + 2-bit length size - 1 (4 bytes)
-        avcc.write(0xE1) // 3 reserved bits + 5-bit SPS count
-        avcc.write((sps.size ushr 8) and 0xFF)
-        avcc.write(sps.size and 0xFF)
-        avcc.write(sps)
-        avcc.write(1)
-        avcc.write((ppsOut.size ushr 8) and 0xFF)
-        avcc.write(ppsOut.size and 0xFF)
-        avcc.write(ppsOut)
-        if (magicCarLinkCompat) {
-            // iPhone AirPlay/210.81 VideoConfig appends a 4-byte trailer (02 00 00 00) after avcC.
-            avcc.write(byteArrayOf(0x02, 0x00, 0x00, 0x00))
-        }
-        val body = avcc.toByteArray()
+        val rewriter =
+            if (magicCarLinkCompat && width == 1280 && height == 720) {
+                MagicCarLinkSliceRewriter.fromSpsPps(rawSps, pps)
+            } else {
+                null
+            }
+        magicSliceRewriter = rewriter
+        val body =
+            if (rewriter != null) {
+                // Match real iPhone's exact 39B 1280x720 High L3.1 avcC + 02 00 00 00 trailer,
+                // which is bit-compatible with UC2W's own idle-screen SPS/PPS.
+                MagicCarLinkSliceRewriter.IPHONE_1280X720_AVCC_BODY.copyOf()
+            } else {
+                val avcc = ByteArrayOutputStream(12 + sps.size + ppsOut.size)
+                avcc.write(1)
+                avcc.write(sps[1].toInt()) // profile
+                avcc.write(sps[2].toInt()) // compat
+                avcc.write(sps[3].toInt()) // level
+                avcc.write(0xFF) // 6 reserved bits + 2-bit length size - 1 (4 bytes)
+                avcc.write(0xE1) // 3 reserved bits + 5-bit SPS count
+                avcc.write((sps.size ushr 8) and 0xFF)
+                avcc.write(sps.size and 0xFF)
+                avcc.write(sps)
+                avcc.write(1)
+                avcc.write((ppsOut.size ushr 8) and 0xFF)
+                avcc.write(ppsOut.size and 0xFF)
+                avcc.write(ppsOut)
+                if (magicCarLinkCompat) {
+                    avcc.write(byteArrayOf(0x02, 0x00, 0x00, 0x00))
+                }
+                avcc.toByteArray()
+            }
         // The header must match catplay `ScreenFrame::config`, otherwise some head units (Audi/DELPHI field test:
         // connection and touch fine, car screen all black) parse later encrypted frames as plaintext NALs -> decode failure:
         //  - small_param[1] |= ScreenFlag::Encrypted(0x04): declares "video frames are encrypted"
@@ -658,19 +668,11 @@ class VideoSender(
         framesDroppedBeforeConfig = 0
         if (magicCarLinkCompat) {
             openingFrame = true
-            // Pack AUD (09 f0) + 3-byte Annex-B SPS (00 00 01 67) + 3-byte Annex-B PPS (00 00 01 68)
-            // so there is NO 4-byte 00 00 00 01 start code inside the payload for UC2W's scanner to strip.
-            val sps67 = sps.copyOf().also { it[0] = 0x67.toByte() }
-            val pps68 = ppsOut.copyOf().also { it[0] = 0x68.toByte() }
-            lastMagicSpsNal =
-                ByteArrayOutputStream(2 + 3 + sps67.size + 3 + pps68.size).apply {
-                    write(byteArrayOf(0x09, 0xF0.toByte()))
-                    write(byteArrayOf(0x00, 0x00, 0x01))
-                    write(sps67)
-                    write(byteArrayOf(0x00, 0x00, 0x01))
-                    write(pps68)
-                }.toByteArray()
-            lastMagicPpsNal = null
+            if (rewriter != null) {
+                log("VIDEO: Magic-Car-Link slice rewriter active: ${rewriter.summary()}")
+            } else {
+                log("VIDEO: Magic-Car-Link slice rewriter unavailable for ${width}x$height (fallback to raw encoder slices)")
+            }
         }
         if (resendsConfig) lastConfigMessage = header + body
         log(
@@ -780,7 +782,8 @@ class VideoSender(
                 }
             }
         }
-        val plain = inspected ?: payload() ?: return
+        val rawPlain = inspected ?: payload() ?: return
+        val plain = magicSliceRewriter?.rewriteLengthPrefixed(rawPlain) ?: rawPlain
 
         // Encryption mode is chosen by the session's et (catplay ScreenFrameCodec):
         //  - ChaCha: header is the AAD, body length includes the 16B tag;
@@ -802,13 +805,6 @@ class VideoSender(
                 }
             }
             openingFrame = false
-            val audSpsPps = lastMagicSpsNal
-            if (audSpsPps != null) {
-                sendSingleNalOpFrame(audSpsPps, frameNanos, output)
-                if (keyFramesSent < 5) {
-                    log("VIDEO: Magic-Car-Link sent AUD+SPS+PPS OP_FRAME (${audSpsPps.size}B) before key #${keyFramesSent + 1}")
-                }
-            }
         }
         val header =
             buildHeader(
