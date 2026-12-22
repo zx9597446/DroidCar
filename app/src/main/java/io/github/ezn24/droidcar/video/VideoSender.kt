@@ -143,6 +143,13 @@ class VideoSender(
     @Volatile
     private var lastConfigMessage: ByteArray? = null
 
+    /** Magic-Car-Link-1.00 / UC2W: raw SPS/PPS NALs (0x67/0x68, L3.1) sent as separate single-NAL OP_FRAMEs before each IDR. */
+    @Volatile
+    private var lastMagicSpsNal: ByteArray? = null
+
+    @Volatile
+    private var lastMagicPpsNal: ByteArray? = null
+
     private var rePrimeDropped = 0
 
     /** AES-CTR keystream instance: state must continue across frames (a fresh one per frame makes the peer decrypt garbage). */
@@ -649,7 +656,11 @@ class VideoSender(
         output.flush()
         configSent = true
         framesDroppedBeforeConfig = 0
-        if (magicCarLinkCompat) openingFrame = true
+        if (magicCarLinkCompat) {
+            openingFrame = true
+            lastMagicSpsNal = sps.copyOf().also { it[0] = 0x67.toByte() }
+            lastMagicPpsNal = ppsOut.copyOf().also { it[0] = 0x68.toByte() }
+        }
         if (resendsConfig) lastConfigMessage = header + body
         log(
             "VIDEO: OK VideoConfig sent avcC=${body.size}B (SPS ${sps.size}B/PPS ${ppsOut.size}B, " +
@@ -780,6 +791,19 @@ class VideoSender(
                 }
             }
             openingFrame = false
+            // UC2W never converts AirPlay VideoConfig (avcC) to Annex-B SPS/PPS on CarLife port 8240;
+            // it forwards raw avcC bytes (ignored by CarLife HU) and only converts single-NAL OP_FRAMEs
+            // (replacing the 4B length prefix with 00 00 00 01). Sending SPS and PPS each as its own
+            // single-NAL OP_FRAME makes UC2W emit valid Annex-B 00 00 00 01 67 + 00 00 00 01 68 before IDR.
+            val spsNal = lastMagicSpsNal
+            val ppsNal = lastMagicPpsNal
+            if (spsNal != null && ppsNal != null) {
+                sendSingleNalOpFrame(spsNal, frameNanos, output)
+                sendSingleNalOpFrame(ppsNal, frameNanos, output)
+                if (keyFramesSent < 5) {
+                    log("VIDEO: Magic-Car-Link sent separate SPS(${spsNal.size}B) + PPS(${ppsNal.size}B) OP_FRAME before key #${keyFramesSent + 1}")
+                }
+            }
         }
         val header =
             buildHeader(
@@ -839,6 +863,39 @@ class VideoSender(
                 }
             log("VIDEO: frame #$framesSent ${plain.size}B${if (syncFrame) " (key #$keyFramesSent)" else ""} sent$extra")
         }
+    }
+
+    /** Sends one raw H.264 NAL as a standalone length-prefixed OP_FRAME (used for UC2W in-band Annex-B SPS/PPS). */
+    private fun sendSingleNalOpFrame(
+        nal: ByteArray,
+        frameNanos: Long,
+        output: java.io.OutputStream,
+    ) {
+        val plain = ByteArray(4 + nal.size)
+        plain[0] = ((nal.size ushr 24) and 0xFF).toByte()
+        plain[1] = ((nal.size ushr 16) and 0xFF).toByte()
+        plain[2] = ((nal.size ushr 8) and 0xFF).toByte()
+        plain[3] = (nal.size and 0xFF).toByte()
+        System.arraycopy(nal, 0, plain, 4, nal.size)
+        val header =
+            buildHeader(
+                OP_FRAME,
+                if (frameCipher is StreamFrameCipher.ChaCha) plain.size + TAG_SIZE else plain.size,
+                frameNanos,
+            )
+        val sealed =
+            when (val cipher = frameCipher) {
+                is StreamFrameCipher.ChaCha ->
+                    AirPlayCrypto.chachaSeal(cipher.key, AirPlayCrypto.nonce64(frameCounter), plain, header)
+                is StreamFrameCipher.AesCtr -> {
+                    aesStream?.applyKeystream(plain)
+                    plain
+                }
+            }
+        frameCounter++
+        output.write(header)
+        output.write(sealed)
+        output.flush()
     }
 
     /** 128-byte message header: u32LE body length, opcode, NTP 32.32 LE timestamp, rest zero. */
@@ -919,9 +976,9 @@ class VideoSender(
          * so this is now 30s, leaving only a very cheap backstop (worst case 30s self-heal for a car that never requests key frames).
          */
         private const val KEYFRAME_INTERVAL_S = 30
-        /** CarlinKit UC2W (Magic-Car-Link-1.00): 2.5Mbps CBR L3.1, iPhone VideoConfig (0x27/0x28 + 02 00 00 00 trailer), single-NAL OP_FRAME. */
-        private const val MAGIC_CAR_LINK_BITRATE = 2_500_000
-        private const val MAGIC_CAR_LINK_QP_MIN = 26
+        /** CarlinKit UC2W (Magic-Car-Link-1.00): 1.8Mbps CBR L3.1 QPmin=30, separate single-NAL SPS/PPS OP_FRAMEs before IDR. */
+        private const val MAGIC_CAR_LINK_BITRATE = 1_800_000
+        private const val MAGIC_CAR_LINK_QP_MIN = 30
 
         /** Upper bound for the video data-port send buffer (see [openDataPort]). */
         private const val SEND_BUFFER_BYTES = 256 * 1024
