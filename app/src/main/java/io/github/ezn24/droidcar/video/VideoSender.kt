@@ -658,9 +658,20 @@ class VideoSender(
         framesDroppedBeforeConfig = 0
         if (magicCarLinkCompat) {
             openingFrame = true
-            // Use 0x27 / 0x28 (nal_ref_idc=1, matching real iPhone) to bypass UC2W's 0x67 17-byte strip bug.
-            lastMagicSpsNal = sps.copyOf().also { it[0] = 0x27.toByte() }
-            lastMagicPpsNal = ppsOut.copyOf().also { it[0] = 0x28.toByte() }
+            // Pack AUD (09 f0) + Annex-B SPS (0x67) + Annex-B PPS (0x68) into one payload whose leading NAL is AUD (type 9).
+            // UC2W checks the first 4B length prefix (matches total payload) and only strips 17B when nal_type == 7,
+            // so leading with AUD bypasses UC2W's SPS chopper and emits clean Annex-B AUD + SPS + PPS before every IDR.
+            val sps67 = sps.copyOf().also { it[0] = 0x67.toByte() }
+            val pps68 = ppsOut.copyOf().also { it[0] = 0x68.toByte() }
+            lastMagicSpsNal =
+                ByteArrayOutputStream(2 + 4 + sps67.size + 4 + pps68.size).apply {
+                    write(byteArrayOf(0x09, 0xF0.toByte()))
+                    write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
+                    write(sps67)
+                    write(byteArrayOf(0x00, 0x00, 0x00, 0x01))
+                    write(pps68)
+                }.toByteArray()
+            lastMagicPpsNal = null
         }
         if (resendsConfig) lastConfigMessage = header + body
         log(
@@ -792,13 +803,11 @@ class VideoSender(
                 }
             }
             openingFrame = false
-            val spsNal = lastMagicSpsNal
-            val ppsNal = lastMagicPpsNal
-            if (spsNal != null && ppsNal != null) {
-                sendSingleNalOpFrame(spsNal, frameNanos, output)
-                sendSingleNalOpFrame(ppsNal, frameNanos, output)
+            val audSpsPps = lastMagicSpsNal
+            if (audSpsPps != null) {
+                sendSingleNalOpFrame(audSpsPps, frameNanos, output)
                 if (keyFramesSent < 5) {
-                    log("VIDEO: Magic-Car-Link sent separate 0x27 SPS(${spsNal.size}B) + 0x28 PPS(${ppsNal.size}B) OP_FRAME before key #${keyFramesSent + 1}")
+                    log("VIDEO: Magic-Car-Link sent AUD+SPS+PPS OP_FRAME (${audSpsPps.size}B) before key #${keyFramesSent + 1}")
                 }
             }
         }
