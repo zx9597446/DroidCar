@@ -3967,12 +3967,18 @@ object SessionController {
                                     // "Display" preference: the stream canvas / virtual display is generated as a percentage of the head-unit resolution.
                                     // Effective only at session setup - the encoder and virtual display size are fixed at this moment;
                                     // the density scales in step, so the logical layout (dp) is identical to 100%.
+                                    val isMagicCarLink =
+                                        client.receiverModel()?.contains("Magic-Car-Link", ignoreCase = true) == true
                                     val scalePct =
-                                        appContext
-                                            ?.let {
-                                                DisplayPrefs
-                                                    .scalePercent(it)
-                                            } ?: 100
+                                        if (isMagicCarLink) {
+                                            100
+                                        } else {
+                                            appContext
+                                                ?.let {
+                                                    DisplayPrefs
+                                                        .scalePercent(it)
+                                                } ?: 100
+                                        }
                                     val scale = scalePct / 100f
                                     // After scaling, round down to an even number (H.264 requirement): the virtual display / compositor / encoder
                                     // must all share one size, so it is aligned at the source (VideoSender also has a fallback)
@@ -3981,11 +3987,19 @@ object SessionController {
                                     val streamH =
                                         ((setup.displayHeight * scale).toInt().coerceAtLeast(180) / 2) * 2
                                     // Frame rate follows the head unit: the setting is only an upper limit (default 60), the receiver's
-                                    // /info maxFPS caps it (2026-11-26; it used to be a fixed 30 / 60 choice)
+                                    // /info maxFPS caps it (2026-11-26; it used to be a fixed 30 / 60 choice).
+                                    // Magic-Car-Link (UC2W) advertises 30fps over AirPlay while Toyota CarLife consumes 27fps:
+                                    // cap at 25fps so UC2W never builds a frame-rate backlog under continuous map motion.
+                                    val effectiveReceiverFps =
+                                        if (isMagicCarLink) {
+                                            minOf(setup.maxFps.coerceIn(24, 60), 25)
+                                        } else {
+                                            setup.maxFps.coerceIn(24, 60)
+                                        }
                                     val fps =
                                         minOf(
                                             appContext?.let { DisplayPrefs.fps(it) } ?: 60,
-                                            setup.maxFps.coerceIn(24, 60),
+                                            effectiveReceiverFps,
                                         )
                                     // Only the current round may go on to video. Several invitations once had three rounds reach
                                     // the screen SETUP within 0.5 s (ChairPlay, 2026-12-16): each started an encoder and built
@@ -4173,7 +4187,12 @@ object SessionController {
                                             val source =
                                                 HiddenDisplaySource(
                                                     context.applicationContext,
-                                                    receiverFps = setup.maxFps.coerceIn(24, 60),
+                                                    receiverFps =
+                                                        if (client.receiverModel()?.contains("Magic-Car-Link", ignoreCase = true) == true) {
+                                                            minOf(setup.maxFps.coerceIn(24, 60), 25)
+                                                        } else {
+                                                            setup.maxFps.coerceIn(24, 60)
+                                                        },
                                                     log = { line -> appendLog(line) },
                                                 )
                                             currentHiddenSource = source

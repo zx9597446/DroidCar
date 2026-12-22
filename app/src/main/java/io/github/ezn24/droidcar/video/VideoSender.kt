@@ -149,6 +149,9 @@ class VideoSender(
 
     private var rePrimeDropped = 0
 
+    @Volatile
+    private var lastMagicKeyFrameRequestAt = 0L
+
     /** AES-CTR keystream instance: state must continue across frames (a fresh one per frame makes the peer decrypt garbage). */
     private val aesStream: AirPlayCrypto.Aes128CtrStream? =
         (frameCipher as? StreamFrameCipher.AesCtr)?.let { AirPlayCrypto.Aes128CtrStream(it.key, it.iv) }
@@ -199,7 +202,8 @@ class VideoSender(
             // then floods out on recovery ("latency + occasional stutter"). With a small buffer writes block early, the composer
             // skips frames the encoder cannot keep up with and the picture stays fresh: for interaction, dropping
             // frames beats building a backlog.
-            runCatching { client.sendBufferSize = SEND_BUFFER_BYTES }
+            val targetSndBuf = if (magicCarLinkCompat) MAGIC_CAR_LINK_SEND_BUFFER_BYTES else SEND_BUFFER_BYTES
+            runCatching { client.sendBufferSize = targetSndBuf }
             client.connect(InetSocketAddress(host, dataPort), 5_000)
             client.tcpNoDelay = true
             // Streaming is a long-lived connection: when the car shuts down or the phone leaves the hotspot the link
@@ -362,7 +366,15 @@ class VideoSender(
      * (BMW iD9 2026-10-20: one forceKeyFrame arrived right after the session started).
      */
     fun requestKeyFrame(): Boolean {
-        if (resendsConfig && lastConfigMessage != null) return reprime("forceKeyFrame")
+        if (magicCarLinkCompat) {
+            // UC2W sends periodic forceKeyFrame every ~1.2s during normal playback. Never arm RePrimeGate
+            // (which drops P-frames and causes 125-200ms freezes) and rate-limit IDR spikes.
+            val now = android.os.SystemClock.uptimeMillis()
+            if (!shouldForwardMagicKeyFrame(now, lastMagicKeyFrameRequestAt)) return true
+            lastMagicKeyFrameRequestAt = now
+        } else if (resendsConfig && lastConfigMessage != null) {
+            return reprime("forceKeyFrame")
+        }
         val codec = encoder ?: return false
         return try {
             val params = android.os.Bundle()
@@ -503,7 +515,10 @@ class VideoSender(
                 attempt.hevc -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
                 // Magic-Car-Link-1.00 / UC2W requires High (CABAC) so MagicCarLinkSliceRewriter stays active
                 // regardless of clarityFirst or AdapterMode.
-                magicCarLinkCompat -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                magicCarLinkCompat -> {
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
                 // The smartBox's hardware decoder showed black for a non-Baseline stream and
                 // displayed Baseline (profile 66) in the reference field run; ask for it explicitly.
                 adapterMode -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
@@ -978,9 +993,17 @@ class VideoSender(
          * so this is now 30s, leaving only a very cheap backstop (worst case 30s self-heal for a car that never requests key frames).
          */
         private const val KEYFRAME_INTERVAL_S = 30
-        /** CarlinKit UC2W (Magic-Car-Link-1.00): 1.5Mbps CBR L3.1 QPmin=31, Annex-B SPS+PPS in VideoConfig. */
-        private const val MAGIC_CAR_LINK_BITRATE = 1_500_000
-        private const val MAGIC_CAR_LINK_QP_MIN = 31
+        /** CarlinKit UC2W (Magic-Car-Link-1.00): 2.5Mbps CBR L3.1 QPmin=26 (ABR floor 1.5Mbps), low-latency sndbuf. */
+        private const val MAGIC_CAR_LINK_BITRATE = 2_500_000
+        private const val MAGIC_CAR_LINK_QP_MIN = 26
+        private const val MAGIC_CAR_LINK_SEND_BUFFER_BYTES = 32 * 1024
+        internal const val MAGIC_CAR_LINK_KEYFRAME_COOLDOWN_MS = 5_000L
+
+        internal fun shouldForwardMagicKeyFrame(
+            nowMs: Long,
+            lastRequestMs: Long,
+            cooldownMs: Long = MAGIC_CAR_LINK_KEYFRAME_COOLDOWN_MS,
+        ): Boolean = lastRequestMs == 0L || nowMs - lastRequestMs >= cooldownMs
 
         /** Upper bound for the video data-port send buffer (see [openDataPort]). */
         private const val SEND_BUFFER_BYTES = 256 * 1024

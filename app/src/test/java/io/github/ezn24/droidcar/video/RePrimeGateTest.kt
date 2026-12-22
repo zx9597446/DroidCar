@@ -56,4 +56,12 @@ class RePrimeGateTest {
         gate.request(400)
         assertEquals(RePrimeGate.Decision.SEND_WITH_CONFIG_TIMEOUT, gate.onFrame(keyFrame = false, nowMillis = 500))
     }
+
+    @Test
+    fun magicCarLinkForceKeyFrameCooldownThrottlesPeriodicStorm() {
+        assertTrue(VideoSender.shouldForwardMagicKeyFrame(nowMs = 1_000L, lastRequestMs = 0L))
+        assertFalse(VideoSender.shouldForwardMagicKeyFrame(nowMs = 2_200L, lastRequestMs = 1_000L))
+        assertFalse(VideoSender.shouldForwardMagicKeyFrame(nowMs = 5_999L, lastRequestMs = 1_000L))
+        assertTrue(VideoSender.shouldForwardMagicKeyFrame(nowMs = 6_000L, lastRequestMs = 1_000L))
+    }
 }
