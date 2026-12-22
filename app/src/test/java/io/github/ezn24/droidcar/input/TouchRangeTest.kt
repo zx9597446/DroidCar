@@ -96,4 +96,12 @@ class TouchRangeTest {
         val c = TouchReports.Contact(0, 1100, 500, true)
         assertEquals(c, TouchReports.toView(c, intArrayOf(32767, 32767), 1160, 540))
     }
+
+    @Test
+    fun normalized32767RangeScalesWhenEnabled() {
+        val c = TouchReports.Contact(0, 16384, 16384, true)
+        val v = TouchReports.toView(c, intArrayOf(32767, 32767), 1280, 720, scaleLargeRange = true)
+        assertEquals(640, v.xPixels)
+        assertEquals(360, v.yPixels)
+    }
 }

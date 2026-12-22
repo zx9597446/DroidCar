@@ -130,6 +130,7 @@ object TouchReports {
         range: IntArray?,
         viewW: Int,
         viewH: Int,
+        scaleLargeRange: Boolean = false,
     ): Contact {
         if (range == null) return contact
 
@@ -140,8 +141,9 @@ object TouchReports {
         ): Int {
             if (max <= 0 || view <= 0) return v
             val ratio = max.toFloat() / view
-            if (ratio in 0.97f..1.03f || ratio > 4f || ratio < 0.25f) return v
-            return (v.toLong() * view / max).toInt()
+            if (ratio in 0.97f..1.03f || ratio < 0.25f) return v
+            if (!scaleLargeRange && ratio > 4f) return v
+            return (v.toLong() * view / max).toInt().coerceIn(0, view - 1)
         }
         return contact.copy(xPixels = scale(contact.xPixels, range[0], viewW), yPixels = scale(contact.yPixels, range[1], viewH))
     }

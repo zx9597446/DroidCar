@@ -3721,6 +3721,8 @@ object SessionController {
                                                 // Touch format is decided by the device descriptor (Digitizer page + single-finger/multi-slot),
                                                 // and falls back to report length when no descriptor is available - not dependent on the head-unit model or uuid
                                                 val touchFormat = hidClass?.touch
+                                                val scaleLargeTouch =
+                                                    client.receiverModel()?.contains("Magic-Car-Link", ignoreCase = true) == true
                                                 TouchReports
                                                     .parse(report, touchFormat)
                                                     ?.map {
@@ -3729,6 +3731,7 @@ object SessionController {
                                                             hidClass?.touchRange,
                                                             TouchRouter.viewWidth,
                                                             TouchRouter.viewHeight,
+                                                            scaleLargeRange = scaleLargeTouch,
                                                         )
                                                     }
                                             } else {

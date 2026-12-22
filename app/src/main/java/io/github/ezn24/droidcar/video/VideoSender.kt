@@ -243,7 +243,7 @@ class VideoSender(
                         add(EncoderAttempt(high = false, level4 = true, hevc = true))
                         add(EncoderAttempt(high = false, level4 = false, hevc = true))
                     }
-                    if (clarityFirst && !adapterMode) add(EncoderAttempt(high = true, level4 = true))
+                    if ((clarityFirst && !adapterMode) || magicCarLinkCompat) add(EncoderAttempt(high = true, level4 = true))
                     add(EncoderAttempt(high = false, level4 = true))
                     add(EncoderAttempt(high = false, level4 = false))
                 }
@@ -501,11 +501,12 @@ class VideoSender(
             when {
                 // HEVC: Main profile, level left to the encoder (the H.264 level 4.0 convention does not apply)
                 attempt.hevc -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+                // Magic-Car-Link-1.00 / UC2W requires High (CABAC) so MagicCarLinkSliceRewriter stays active
+                // regardless of clarityFirst or AdapterMode.
+                magicCarLinkCompat -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
                 // The smartBox's hardware decoder showed black for a non-Baseline stream and
                 // displayed Baseline (profile 66) in the reference field run; ask for it explicitly.
                 adapterMode -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-                magicCarLinkCompat && !clarityFirst ->
-                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
                 attempt.high -> setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
             }
             if (attempt.level4) {
